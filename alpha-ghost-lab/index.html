@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Alpha Ghost Lab — reveal color hidden by transparency</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1020;--panel:#151c31;--ink:#eef4ff;--muted:#9fb0ca;--a:#7cf4c8;--b:#ffca6b;--line:#2a3654}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 15% 0,#18264c 0,#0b1020 45%);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:1100px;margin:auto;padding:36px 18px 70px}h1{font-size:clamp(2rem,6vw,4.6rem);line-height:.95;margin:.15em 0}.kicker{color:var(--a);font-weight:800;letter-spacing:.12em;text-transform:uppercase}
+.lead{max-width:760px;color:var(--muted);font-size:1.12rem}.bar,.card{background:color-mix(in srgb,var(--panel) 92%,transparent);border:1px solid var(--line);border-radius:18px}
+.bar{padding:16px;display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:24px 0}.button,button{border:0;border-radius:999px;padding:11px 17px;font-weight:800;cursor:pointer;background:var(--a);color:#06130f}
+button.secondary,.button.secondary{background:#273452;color:var(--ink)}input[type=file]{position:absolute;left:-9999px}.status{margin-left:auto;color:var(--muted)}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:15px}.card{padding:13px}.card h2{font-size:1rem;margin:0 0 10px}.card p{color:var(--muted);font-size:.88rem;min-height:2.7em}
+.stage{height:260px;border-radius:12px;overflow:hidden;background-color:#fff;background-image:linear-gradient(45deg,#d8dde7 25%,transparent 25%),linear-gradient(-45deg,#d8dde7 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#d8dde7 75%),linear-gradient(-45deg,transparent 75%,#d8dde7 75%);background-size:24px 24px;background-position:0 0,0 12px,12px -12px,-12px 0}
+canvas{width:100%;height:100%;object-fit:contain;image-rendering:pixelated}.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:16px 0}.metric{padding:14px}.metric b{display:block;font-size:1.7rem;color:var(--b)}details{margin-top:20px;padding:18px}.small{font-size:.86rem;color:var(--muted)}
+@media(max-width:760px){.grid,.metrics{grid-template-columns:1fr}.status{width:100%;margin:0}.stage{height:230px}}
+</style>
+</head>
+<body><main>
+<div class="kicker">A one-file image forensic</div>
+<h1>Your transparent PNG may not be empty.</h1>
+<p class="lead">Alpha can hide RGB without deleting it. Some image and AI workflows later expose or process that color. Alpha Ghost Lab runs entirely in this tab: reveal the hidden layer, compare it, and export a copy that zeros only fully transparent pixels.</p>
+<div class="bar">
+<label class="button" for="pick">Open PNG</label><input id="pick" type="file" accept=".png,image/png">
+<button id="sample" class="secondary">Load built-in ghost</button>
+<button id="download" disabled>Download cleaned PNG</button>
+<span id="status" class="status" role="status">No image loaded</span>
+</div>
+<section class="metrics">
+<div class="card metric"><b id="hiddenCount">—</b><span>fully transparent pixels carrying color</span></div>
+<div class="card metric"><b id="partialCount">—</b><span>partially transparent edge pixels preserved</span></div>
+<div class="card metric"><b id="changedCount">—</b><span>pixels changed in the cleaned copy</span></div>
+</section>
+<section class="grid">
+<article class="card"><h2>1 · Visible composite</h2><p>What a normal viewer shows over a checkerboard.</p><div class="stage"><canvas id="visible"></canvas></div></article>
+<article class="card"><h2>2 · RGB with alpha forced open</h2><p>The stored color channels, including pixels that looked empty.</p><div class="stage"><canvas id="revealed"></canvas></div></article>
+<article class="card"><h2>3 · Deliberately cleaned</h2><p>Only alpha-zero RGB is set to black. Visible and soft-edge RGBA samples remain byte-for-byte unchanged.</p><div class="stage"><canvas id="cleaned"></canvas></div></article>
+</section>
+<details class="card" open><summary><b>What the lab changes—and what it refuses to change</b></summary>
+<p>For each pixel with alpha exactly 0, the cleaned copy writes RGB = 0,0,0 and leaves alpha at 0. Every pixel with alpha 1–255 is copied unchanged. That conservative rule avoids erasing color used by anti-aliased edges, glass, smoke or hair.</p>
+<p class="small">Local-only: this file has no network requests, analytics, accounts or uploads. Supports non-interlaced 8-bit RGBA PNGs up to 4 million pixels and 24 MB. Export preserves pixel bytes outside the cleanup but omits original metadata and color profiles, which can affect appearance in color-managed viewers. This is a diagnostic, not a promise that every downstream model treats transparency the same way.</p></details>
+</main>
+<script>
+
+const signature = Uint8Array.of(137,80,78,71,13,10,26,10);
+const maxPixels = 4_000_000, maxFile = 24_000_000;
+const ascii = new TextEncoder();
+const crcTable = Uint32Array.from({length:256}, (_, i) => {
+  for (let bit=0; bit<8; bit++) i=(i>>>1)^((i&1)?0xedb88320:0);
+  return i>>>0;
+});
+function crc(bytes) {
+  let value=0xffffffff;
+  for (const byte of bytes) value=crcTable[(value^byte)&255]^(value>>>8);
+  return (value^0xffffffff)>>>0;
+}
+function join(parts) {
+  const out=new Uint8Array(parts.reduce((n,part)=>n+part.length,0));
+  let offset=0;
+  for (const part of parts) {out.set(part,offset);offset+=part.length;}
+  return out;
+}
+function paeth(a,b,c) {
+  const p=a+b-c, da=Math.abs(p-a), db=Math.abs(p-b), dc=Math.abs(p-c);
+  return da<=db&&da<=dc?a:db<=dc?b:c;
+}
+async function inflate(data, size) {
+  const result=new Uint8Array(size);
+  const reader=new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate")).getReader();
+  let at=0;
+  try {
+    for (;;) {
+      const {done,value}=await reader.read();
+      if(done) break;
+      if(at+value.length>size) throw new Error("PNG scanlines exceed the declared size.");
+      result.set(value,at);at+=value.length;
+    }
+    if(at!==size) throw new Error("PNG scanlines are incomplete.");
+    return result;
+  } finally {await reader.cancel();}
+}
+async function decodePng(bytes) {
+  if(bytes.length>maxFile||!signature.every((b,i)=>bytes[i]===b)) throw new Error("Open a PNG file up to 24 MB.");
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  let pos=8,width=0,height=0,ended=false,seenData=false,closedData=false;
+  const chunks=[];
+  while(pos+12<=bytes.length) {
+    const n=view.getUint32(pos), end=pos+8+n;
+    if(end+4>bytes.length) throw new Error("PNG chunk is incomplete.");
+    const type=String.fromCharCode(...bytes.subarray(pos+4,pos+8)), data=bytes.subarray(pos+8,end);
+    if(crc(bytes.subarray(pos+4,end))!==view.getUint32(end)) throw new Error("PNG checksum does not match.");
+    if (pos===8 && type!=="IHDR") throw new Error("The PNG header is missing.");
+    if(type==="IHDR") {
+      if(pos!==8||n!==13) throw new Error("The PNG header is invalid.");
+      width=view.getUint32(pos+8);height=view.getUint32(pos+12);
+      if(!width||!height||width*height>maxPixels) throw new Error("Use an image with up to 4 million pixels.");
+      if(data[8]!==8||data[9]!==6||data[10]||data[11]||data[12]) {
+        throw new Error("Use a non-interlaced 8-bit RGBA PNG. Indexed and other PNG formats are not supported.");
+      }
+    } else if(type==="IDAT") {
+      if(closedData) throw new Error("PNG image chunks are out of order.");
+      seenData=true; chunks.push(data);
+    } else if(type==="IEND") {
+      if(n||!seenData||end+4!==bytes.length) throw new Error("The PNG end marker is invalid.");
+      ended=true;break;
+    } else {
+      if(seenData) closedData=true;
+      if(["acTL","fcTL","fdAT"].includes(type)) throw new Error("Animated PNGs are not supported.");
+      if(type!=="PLTE"&&!(type.charCodeAt(0)&32)) throw new Error("This PNG has an unsupported critical chunk.");
+    }
+    pos=end+4;
+  }
+  if(!ended) throw new Error("The PNG is incomplete.");
+  const stride=width*4;
+  const raw=await inflate(join(chunks),(stride+1)*height);
+  const pixels=new Uint8Array(stride*height);
+  for(let y=0;y<height;y++) {
+    const rowStart=y*stride, inputStart=y*(stride+1), mode=raw[inputStart];
+    if(mode>4) throw new Error("The PNG contains an invalid scanline filter.");
+    for(let x=0;x<stride;x++) {
+      const i=rowStart+x, l=x>=4?pixels[i-4]:0, u=y?pixels[i-stride]:0, ul=y&&x>=4?pixels[i-stride-4]:0;
+      let pred=0;
+      if(mode===1) pred=l;
+      if(mode===2) pred=u;
+      if(mode===3) pred=(l+u)>>>1;
+      if(mode===4) pred=paeth(l,u,ul);
+      pixels[i]=raw[inputStart+1+x]+pred;
+    }
+  }
+  return {width,height,pixels};
+}
+function chunk(type, data) {
+  const body=join([ascii.encode(type),data]), out=new Uint8Array(body.length+8), view=new DataView(out.buffer);
+  view.setUint32(0,data.length);out.set(body,4);view.setUint32(out.length-4,crc(body));return out;
+}
+async function encodePng({width,height,pixels}) {
+  const header=new Uint8Array(13), view=new DataView(header.buffer);
+  view.setUint32(0,width);view.setUint32(4,height);header[8]=8;header[9]=6;
+  const stride=width*4, raw=new Uint8Array((stride+1)*height);
+  for(let y=0;y<height;y++) raw.set(pixels.subarray(y*stride,(y+1)*stride),y*(stride+1)+1);
+  const compressed=new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream("deflate"))).arrayBuffer());
+  return new Blob([signature,chunk("IHDR",header),chunk("IDAT",compressed),chunk("IEND",new Uint8Array())],{type:"image/png"});
+}
+function clearHidden(pixels) {
+  const out=pixels.slice(), stats={hidden:0,partial:0,changed:0};
+  for(let i=0;i<out.length;i+=4) {
+    const a=out[i+3];
+    if(a===0&&(out[i]||out[i+1]||out[i+2])) {out[i]=out[i+1]=out[i+2]=0;stats.hidden++;stats.changed++;}
+    if(a>0&&a<255) stats.partial++;
+  }
+  return {out,stats};
+}
+const $=id=>document.getElementById(id);
+let cleaned=null, sourceName="image", selection=0;
+function paint(id,width,height,pixels) {
+  const canvas=$(id);canvas.width=width;canvas.height=height;
+  canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(pixels),width,height),0,0);
+}
+function render({width,height,pixels},name) {
+  sourceName=(name||"image").replace(/\.[^.]+$/,"");
+  const revealed=pixels.slice();
+  for(let i=3;i<revealed.length;i+=4) revealed[i]=255;
+  const {out,stats}=clearHidden(pixels);
+  paint("visible",width,height,pixels);
+  paint("revealed",width,height,revealed);
+  paint("cleaned",width,height,out);
+  cleaned={width,height,pixels:out};
+  $("hiddenCount").textContent=stats.hidden.toLocaleString();
+  $("partialCount").textContent=stats.partial.toLocaleString();
+  $("changedCount").textContent=stats.changed.toLocaleString();
+  $("status").textContent=width+" × "+height+" · decoded locally";
+  $("download").disabled=false;
+}
+$("pick").addEventListener("change",async e=>{
+  const file=e.target.files[0]; if(!file)return;
+  const request=++selection;
+  cleaned=null;$("download").disabled=true;$("status").textContent="Reading PNG…";
+  for(const id of ["hiddenCount","partialCount","changedCount"]) $(id).textContent="—";
+  for(const id of ["visible","revealed","cleaned"]) $(id).width=0;
+  try {
+    if(file.size>maxFile) throw new Error("Open a PNG file up to 24 MB.");
+    const image=await decodePng(new Uint8Array(await file.arrayBuffer()));
+    if(request===selection) render(image,file.name);
+  } catch(error) {if(request===selection) $("status").textContent=error.message;}
+});
+$("sample").onclick=()=>{
+  ++selection;
+  const width=480,height=300,pixels=new Uint8Array(width*height*4);
+  for(let y=0;y<height;y++)for(let x=0;x<width;x++) {
+    const i=(y*width+x)*4, d=Math.hypot((x-240)/1.2,y-151);
+    if(d<78) pixels.set([124,244,200,d>73?96:255],i);
+    if(x>285&&x<415&&y>120&&y<245&&((x>>3)+(y>>3))%2===0) pixels.set([255,66,150,0],i);
+  }
+  render({width,height,pixels},"alpha-ghost-sample.png");
+};
+$("download").onclick=async()=>{
+  if(!cleaned)return;
+  const image=cleaned, name=sourceName, request=selection;
+  $("download").disabled=true;
+  try {
+    const blob=await encodePng(image);
+    if(request!==selection)return;
+    const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name+"-alpha-clean.png";a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+  } catch {if(request===selection) $("status").textContent="Could not export this PNG.";}
+  finally {if(request===selection) $("download").disabled=false;}
+};
+</script></body></html>
